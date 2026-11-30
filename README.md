@@ -41,13 +41,19 @@ device.close()
 
 ## Methods
 
-* **Dobot(port, verbose=False)** Creates an instance of Dobot connected to the given serial port.
-    * **port**: _string_ with name of serial port to connect
-    * **verbose**: _bool_ will print to console all serial communications
+* **Dobot(port=None, verbose=False)** Creates an instance of Dobot connected to the given serial port. `port=None` picks a Dobot USB serial device (VID 4292 or 6790).
+    * **port**: _string_ serial port name. Omit it to auto-detect.
+    * **verbose**: _bool_ prints the serial trail. Lines look like `pydobot: >> ...`, `pydobot: << ...`, `pydobot: waiting for command N`, `pydobot: command N executed`, and a pose dump. Quiet when false.
 
 * **.get_pose()** Returns the current pose of the Dobot, as a `Pose` named tuple (position and joints).
     * **position**: _Position_ with (x, y, z, r) coordinates
     * **joints**: _Joints_ with (j1, j2, j3, j4) angles
+
+* **.pose()** Same reading as `get_pose()`, returned as a flat tuple `(x, y, z, r, j1, j2, j3, j4)`.
+
+* **.wait(ms)** Queues a delay of `ms` milliseconds (protocol command 110).
+
+* **.get_eio(address)** / **.set_eio(address, level)** Read or write an EIO level (protocol id 131). `set_io` is the separate helper for addresses 1 to 22.
 
 * **.move_to(x=None, y=None, z=None, r=0, wait=True, mode=None, position=None)** Queues a translation for the Dobot to the given coordinates or a `Position` object, keeps any unspecified parameters the same.
     * **x**: _float_ x cartesian coordinate to move
@@ -86,7 +92,9 @@ device.close()
     * **z**: _float_ z coordinate
     * **r**: _float_ effector rotation - NOT USED ON MAGICIAN
 
-* **MODE_PTP** Enum class for various PTP modes such as `JUMP_XYZ`, `MOVJ_XYZ`, `MOVL_XYZ`, etc. - DO NOT TOUCH UNLESS YOU KNOW WHAT YOU ARE DOING
+* **MODE_PTP** Enum class for various PTP modes such as `JUMP_XYZ`, `MOVJ_XYZ`, `MOVL_XYZ`, etc. `PTPMode` is the same enum. - DO NOT TOUCH UNLESS YOU KNOW WHAT YOU ARE DOING
+
+`move_to` defaults stay `wait=True` and `MODE_PTP.MOVJ_XYZ`. Classic pydobot used `wait=False` and `MOVL_XYZ`. Pass those arguments when you want that motion.
 
 * **DobotException** Custom exception class for handling Dobot-related errors.
 
