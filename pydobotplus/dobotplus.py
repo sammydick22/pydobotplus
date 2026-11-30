@@ -1,17 +1,16 @@
-import pydobotplus
-import math
-import struct
-from pydobotplus.message import Message
-import struct
-import math
 import logging
+import math
+import struct
+import time
+from collections import deque
 from enum import IntEnum
 from threading import RLock
-from typing import NamedTuple, Set, Optional
-import time
+from typing import NamedTuple, Optional, Set
+
 import serial
 from serial.tools import list_ports
-from collections import deque
+
+from pydobotplus.message import Message
 
 
 MAX_QUEUE_LEN = 32
@@ -36,6 +35,9 @@ class MODE_PTP(IntEnum):
     MOVL_INC = 0x07
     MOVJ_XYZ_INC = 0x08
     JUMP_MOVL_XYZ = 0x09
+
+
+PTPMode = MODE_PTP
 
 
 STEP_PER_CIRCLE = 360.0 / 1.8 * 10.0 * 16.0
@@ -201,9 +203,10 @@ class Alarm(IntEnum):
 
 class Dobot:
 
-    def __init__(self, port: Optional[str] = None) -> None:
+    def __init__(self, port: Optional[str] = None, verbose: bool = False) -> None:
 
-        self.logger = logging.Logger(__name__)
+        self.verbose = bool(verbose)
+        self.logger = logging.getLogger("pydobotplus")
         self._lock = RLock()
 
         if port is None:
@@ -211,7 +214,6 @@ class Dobot:
             ports = list_ports.comports()
             for thing in ports:
                 if thing.vid in (4292, 6790):
-                    self.logger.debug(f"Found a com port to talk to DOBOT ({thing}).")
                     port = thing.device
                     break
             else:
@@ -225,9 +227,10 @@ class Dobot:
                 stopbits=serial.STOPBITS_ONE,
                 bytesize=serial.EIGHTBITS)
         except serial.serialutil.SerialException as e:
+            self._say("failed to open serial port")
             raise DobotException from e
 
-        self.logger.debug('pydobot: %s open' % self._ser.name if self._ser.isOpen() else 'failed to open serial port')
+        self._say("%s open" % self._ser.name)
 
         self._set_queued_cmd_start_exec()
         self._set_queued_cmd_clear()
@@ -243,9 +246,14 @@ class Dobot:
             self.clear_alarms()
 
     def close(self) -> None:
+        name = self._ser.name
         with self._lock:
             self._ser.close()
-        self.logger.debug('pydobot: %s closed' % self._ser.name)
+        self._say("%s closed" % name)
+
+    def _say(self, *parts) -> None:
+        if self.verbose:
+            print("pydobot:", *parts)
 
     def _send_command(self, msg, wait = False) -> Message:
         with self._lock:
@@ -256,8 +264,9 @@ class Dobot:
             raise DobotException("No response!")
         if not wait:
             return msg
-        
+
         expected_idx = struct.unpack_from('L', msg.params, 0)[0]
+        self._say("waiting for command", expected_idx)
         while True:
             current_idx = self._get_queued_cmd_current_index()
 
@@ -265,13 +274,11 @@ class Dobot:
                 time.sleep(0.1)
                 continue
             break
+        self._say("command %d executed" % current_idx)
         return msg
-        
-        
 
     def _send_message(self, msg) -> None:
-
-        self.logger.debug('pydobot: >>', msg)
+        self._say(">>", msg)
         with self._lock:
             self._ser.write(msg.bytes())
 
@@ -282,24 +289,28 @@ class Dobot:
         last_byte = None
         tries = 5
         while not begin_found and tries > 0:
-            current_byte = ord(self._ser.read(1))
+            raw = self._ser.read(1)
+            if not raw:
+                tries = tries - 1
+                continue
+            current_byte = raw[0]
             if current_byte == 170:
                 if last_byte == 170:
                     begin_found = True
             last_byte = current_byte
             tries = tries - 1
         if begin_found:
-            payload_length = ord(self._ser.read(1))
+            length_byte = self._ser.read(1)
+            if not length_byte:
+                return None
+            payload_length = length_byte[0]
             payload_checksum = self._ser.read(payload_length + 1)
             if len(payload_checksum) == payload_length + 1:
                 b = bytearray([0xAA, 0xAA])
                 b.extend(bytearray([payload_length]))
                 b.extend(payload_checksum)
                 msg = Message(b)
-                self.logger.debug('Lenght', payload_length)
-                self.logger.debug(payload_checksum)
-                self.logger.debug('MessageID:', payload_checksum[0])
-                self.logger.debug('pydobot: <<', ":".join('{:02x}'.format(x) for x in b))
+                self._say("<<", msg)
                 return msg
         return None
 
@@ -308,7 +319,7 @@ class Dobot:
         msg.id = 10
         response = self._send_command(msg)
 
-        return Pose(
+        pose = Pose(
             Position(
                 struct.unpack_from('f', response.params, 0)[0],
                 struct.unpack_from('f', response.params, 4)[0],
@@ -322,6 +333,41 @@ class Dobot:
                 struct.unpack_from('f', response.params, 28)[0]
             )
         )
+        self._trace_pose(pose)
+        return pose
+
+    def _trace_pose(self, pose: Pose) -> None:
+        position = pose.position
+        joints = pose.joints
+        self._say(
+            "x:%03.1f y:%03.1f z:%03.1f r:%03.1f j1:%03.1f j2:%03.1f j3:%03.1f j4:%03.1f"
+            % (position.x, position.y, position.z, position.r, joints.j1, joints.j2, joints.j3, joints.j4)
+        )
+
+    def pose(self):
+        current = self.get_pose()
+        return (*current.position, *current.joints)
+
+    def wait(self, ms):
+        msg = Message()
+        msg.id = 110
+        msg.ctrl = 0x03
+        msg.params = bytearray(struct.pack("I", ms))
+        return self._send_command(msg)
+
+    def get_eio(self, address):
+        msg = Message()
+        msg.id = 131
+        msg.ctrl = 0x00
+        msg.params = bytearray([address])
+        return self._send_command(msg)
+
+    def set_eio(self, address, level):
+        msg = Message()
+        msg.id = 131
+        msg.ctrl = 0x01
+        msg.params = bytearray([address, level])
+        return self._send_command(msg)
 
     def get_alarms(self) -> Set[Alarm]:
 
@@ -482,12 +528,11 @@ class Dobot:
         return struct.unpack_from('I', response.params, 0)[0]
 
     def wait_for_cmd(self, cmd_id):
+        self._say("waiting for command", cmd_id)
         current_cmd_id = self._get_queued_cmd_current_index()
         while cmd_id > current_cmd_id:
-            self.logger.debug("Current-ID", current_cmd_id)
-            self.logger.debug("Waiting for", cmd_id)
-
             current_cmd_id = self._get_queued_cmd_current_index()
+        self._say("command %d executed" % current_cmd_id)
 
     def _set_home_cmd(self):
         msg = Message()
@@ -770,7 +815,7 @@ class Dobot:
 
     def conveyor_belt_distance(self, speed_mm_per_sec, distance_mm, direction=1, interface=0):
         if speed_mm_per_sec > 100:
-            raise pydobotplus.dobot.DobotException("Speed must be <= 100 mm/s")
+            raise DobotException("Speed must be <= 100 mm/s")
 
 
         MM_PER_REV = 34 * math.pi  # Seems to actually be closer to 36mm when measured but 34 works better
@@ -801,7 +846,6 @@ class Dobot:
         msg.params.extend(bytearray([0x01]))
         msg.params.extend(bytearray([version]))  # Version1=0, Version2=1
         response = self._send_command(msg)
-        print(response)
         r = struct.unpack_from('?', response.params, 0)[0]
         g = struct.unpack_from('?', response.params, 1)[0]
         b = struct.unpack_from('?', response.params, 2)[0]
@@ -842,8 +886,7 @@ class Dobot:
         if y is None: y = current_pose.y
         if z is None: z = current_pose.z
         if r is None: r = current_pose.r
-        print(current_pose)
-        
+
         if mode is None:
             mode = MODE_PTP.MOVJ_XYZ  # Use default mode if not provided
             
